@@ -20,9 +20,10 @@ sys.path.insert(0, str(ROOT / 'tests/plane_faults'))
 import fault_tap
 
 POINT, SET_MODE = 192, 176
+AIRSPEED, ALTITUDE, COURSE_OVER_GROUND = 43000, 43001, 43002
+GUIDANCE = (COURSE_OVER_GROUND, AIRSPEED, ALTITUDE)
 COURSE, HEIGHT = 60, 65
 MODULES = ('telemetry', 'air_data', 'arduplane_control')
-TARGET_MASK = 0xFDF8
 
 
 def offset(origin_lat, origin_lon, lat, lon):
@@ -102,6 +103,22 @@ def packet_frames(codec, records):
         frame = frames[0]
         need((frame.get_srcSystem(), frame.get_srcComponent()) == (245, 191), 'unexpected bridge MAVLink sender identity')
         yield record, frame
+
+
+def command_acks(codec, records, command, after, result=0, kinds='R'):
+    for record in records:
+        if record.disposition not in kinds or not 0 < record.at - after <= 1.5:
+            continue
+        decoder = codec.MAVLink(None)
+        decoder.robust_parsing = True
+        for msg in decoder.parse_buffer(record.data) or []:
+            if msg.get_type() == 'COMMAND_ACK' and (msg.get_srcSystem(), msg.get_srcComponent(),
+                    msg.command, msg.result, msg.target_system, msg.target_component) == (1, 1, command, result, 245, 191):
+                yield record, msg
+
+
+def is_navigation(message):
+    return message.get_type() == 'COMMAND_INT' and message.command in (POINT, *GUIDANCE)
 
 
 class Mission:
@@ -235,19 +252,20 @@ class Mission:
         times = [r['published'] for k, r in rows.items() if k.startswith('DESIRED_')]
         return rows if max(times) - min(times) <= .35 else None
 
-    def acquire(self, course=COURSE, height=HEIGHT, *, verify=True):
+    def acquire(self, course=COURSE, height=HEIGHT, speed=22, *, verify=True):
         ready = self.wait(22, lambda: self.helm(acquire_preparation='READY') and self.flight.trimmed(LOITER) and
                           self.runtime(plane_profile='VERIFIED', plane_parameters_verified=self.profile_parameters,
                                        plane_watchdog_started=1),
                           'bridge profile, watched heartbeat, stock helm, or native Loiter not ready')
         self.flight.event('acquire_ready', evidence=ready)
         mark = self.notify('MAVMOOS_NAV_CONTROL', 'acquire')
-        self.flight.event('acquire', request_mono=mark, course=course, height=height)
+        self.flight.event('acquire', request_mono=mark, course=course, height=height, airspeed=speed)
         self.wait(6, lambda: self.flight.heartbeat(GUIDED, True, mark) and self.helm(mark, state='ACTIVE'),
                   'fresh Guided and active stock helm did not follow explicit acquisition')
         if verify:
-            pair = self.wait(6, lambda: self.target(course, height, mark), 'no new paired target after stock helm acquire')
-            self.flight.event('target_verified', evidence=pair)
+            guidance = self.wait(6, lambda: self.guidance(course, height, mark, speed),
+                                 'new Guided course, airspeed and altitude lacked addressed FC acknowledgements')
+            self.flight.event('guidance_acknowledged', evidence=guidance)
         return mark
 
     def configure_leg(self, course, height=HEIGHT, speed=22):
@@ -275,30 +293,29 @@ class Mission:
         return ((r, m) for r, m in packet_frames(self.flight.codec, self.trace_records())
                 if r.at >= after and r.disposition in kinds)
 
-    def target(self, course, height, after):
-        positions = self.flight.monitor.messages
-        home = self.flight.latest('HOME_POSITION', max_age=10)
-        if not home:
-            return None
+    def acknowledged(self, command, value, after):
         for record, msg in self.tx(after):
-            if msg.get_type() != 'COMMAND_INT' or msg.command != POINT or abs(msg.z - height) > .05:
+            if msg.get_type() != 'COMMAND_INT' or msg.command != command:
                 continue
-            need((msg.frame, msg.target_system, msg.target_component, msg.param1, msg.param2, msg.param3, msg.param4) ==
-                 (6, 1, 1, -1, 0, 0, 0), 'Plane target encoded unexpected frame, destination or mode-change flag')
-            before = next((r for r in reversed(positions) if r['mavpackettype'] == 'GLOBAL_POSITION_INT' and
-                           0 <= record.at - r['mono'] <= .25), None)
-            paired = next((r for r in positions if r['mavpackettype'] == 'POSITION_TARGET_GLOBAL_INT' and
-                           0 < r['mono'] - record.at <= 1.5 and r['lat_int'] == msg.x and r['lon_int'] == msg.y and
-                           r['coordinate_frame'] == 0 and r['type_mask'] == TARGET_MASK and
-                           abs(r['alt'] - height - home['altitude'] / 1000) <= .12), None)
-            if paired and before:
-                north, east = offset(before['lat'], before['lon'], msg.x, msg.y)
-                home_range = math.hypot(*offset(home['latitude'], home['longitude'], msg.x, msg.y))
-                lookahead, projected = math.hypot(north, east), angle(north, east)
-                if 290 <= lookahead <= 310 and abs(signed_turn(course, projected)) <= 5 and home_range <= 1081:
-                    return {'sent_mono': record.at, 'frame': msg.to_dict(), 'readback': paired, 'before': before,
-                            'lookahead_m': lookahead, 'course_deg': projected, 'home_distance_m': home_range}
+            if abs((msg.z if command == ALTITUDE else msg.param2) - value) > .05:
+                continue
+            frame, slew = {COURSE_OVER_GROUND: (0, 10), AIRSPEED: (0, 2), ALTITUDE: (6, 0)}[command]
+            need((msg.frame, msg.target_system, msg.target_component, msg.param1, msg.param3, msg.param4, msg.x, msg.y) ==
+                 (frame, 1, 1, 0, slew, 0, 0, 0), 'native Guided command changed frame, destination, type or slew')
+            ack = next(command_acks(self.flight.codec, self.trace_records(), command, record.at), None)
+            if ack:
+                return {'sent_mono': record.at, 'frame': msg.to_dict(),
+                        'ack_mono': ack[0].at, 'ack': ack[1].to_dict()}
         return None
+
+    def guidance(self, course, height, after, speed=22):
+        result = {name: self.acknowledged(command, value, after) for name, command, value in
+                  (('course', COURSE_OVER_GROUND, course), ('airspeed', AIRSPEED, speed), ('altitude', ALTITUDE, height))}
+        if not all(result.values()):
+            return None
+        need(not any(msg.command == POINT for _, msg in navigation_frames(self, after)),
+             'conventional live helm emitted a geographic reposition command')
+        return result
 
     def fault(self, mode):
         bracket = fault_tap.set_mode(self.control, mode)
@@ -444,8 +461,8 @@ def mode_frames(mission, mode, after=0, kinds='T'):
             m.command == SET_MODE and m.param1 == 1 and m.param2 == mode]
 
 
-def points(mission, after=0, kinds='T'):
-    return [(r, m) for r, m in mission.tx(after, kinds) if m.get_type() == 'COMMAND_INT' and m.command == POINT]
+def navigation_frames(mission, after=0, kinds='T'):
+    return [(record, message) for record, message in mission.tx(after, kinds) if is_navigation(message)]
 
 
 def ensure_for(mission, seconds, predicate, error):
@@ -500,12 +517,10 @@ def normal(mission):
     first_track = track(flight, COURSE, HEIGHT, acquired)
     # A real NothingToDo/NoGoalBehavior from the unchanged producer opens the
     # short handoff window. Keep its end under the configured 1.0 s bound.
-    def confirmed_pause_point():
-        pair = mission.target(COURSE, HEIGHT, max(first_track['end_mono'], now() - .45))
-        if pair and mission.runtime(pair['sent_mono'], permission='true', plane_target='VERIFIED'):
-            return pair
+    anchor = mission.wait(2, lambda: mission.runtime(first_track['end_mono'], permission='true',
+                                                     plane_guidance='ACKNOWLEDGED'),
+                          'no acknowledged native guidance before normal handoff')
 
-    anchor = mission.wait(5, confirmed_pause_point, 'no fresh confirmed target before normal handoff')
     pause_request = mission.notify('DEPLOY', 'false')
     pause = mission.wait(.8, lambda: mission.helm(pause_request, state='PAUSED'), 'stock helm did not produce a normal handoff')
     off = mission.latest('IVPHELM_ALLSTOP', 'pHelmIvP', pause_request)
@@ -515,15 +530,30 @@ def normal(mission):
                           'bounded normal handoff failed to resume')
     need(resume['mono'] - pause['mono'] < 1.0 and flight.heartbeat(GUIDED, True), 'handoff exceeded its window or left Guided')
     fresh = mission.wait(2, lambda: mission.producer(COURSE, HEIGHT, resume_request), 'resume lacked new stock helm scalars')
-    mission.wait(5, lambda: mission.target(COURSE, HEIGHT, resume_request), 'fresh target after normal handoff not verified')
+    mission.wait(2, lambda: mission.runtime(resume_request, permission='true', plane_guidance='ACKNOWLEDGED'),
+                 'fresh stock guidance did not resume on the current Guided settings')
     need(not mode_frames(mission, GUIDED, pause_request), 'normal handoff unexpectedly sent a new mode request')
-    sent_during_pause = [r.at for r, _ in points(mission, pause['mono']) if r.at < resume_request]
-    need(not sent_during_pause, 'old navigation escaped during the confirmed normal pause')
+    need(not navigation_frames(mission, pause_request), 'pause or unchanged resumed guidance reissued commands')
     flight.event('normal_handoff', anchor=anchor, pause=pause, resume=resume, producer_after_resume=fresh)
+
+    speed_mark = mission.notify('PLANE_SPEED_UPDATE', 'speed=18')
+    changed = mission.wait(4, lambda: mission.acknowledged(AIRSPEED, 18, speed_mark),
+                           'changed stock helm speed did not produce a new native airspeed command')
+
+    def measured_airspeed():
+        samples = [row for row in flight.monitor.messages if row['mavpackettype'] == 'AIRSPEED' and row['id'] == 0 and
+                   row['mono'] >= max(changed['ack_mono'], now() - 2)]
+        if len(samples) >= 7 and samples[-1]['mono'] - samples[0]['mono'] >= 1.5 and all(
+                row['flags'] & 3 == 2 and abs(row['airspeed'] - 18) <= 1.75 for row in samples):
+            return samples
+
+    measured = mission.wait(13, measured_airspeed, 'FC did not physically track the changed helm airspeed')
+    need([m.command for _, m in navigation_frames(mission, speed_mark)] == [AIRSPEED],
+         'a speed-only update rewrote course or altitude or resent the speed')
     mark = mission.notify('MAVMOOS_NAV_CONTROL', 'release')
     handed = released(mission, mark, 'operator_release')
     loiter_orbit = orbit(flight, LOITER, handed)
-    need(not points(mission, handed), 'released navigation leaked into native Loiter')
+    need(not navigation_frames(mission, handed), 'released navigation leaked into native Loiter')
 
     # Explicit Loiter and RTL are the native-action surface in the same plugin.
     second_course, second_height = 180, 75
@@ -531,7 +561,7 @@ def normal(mission):
     acquired = mission.acquire(second_course, second_height)
     second_track = track(flight, second_course, second_height, acquired)
     loiter = native_command(mission, 'loiter', LOITER, 'explicit_loiter')
-    ensure_for(mission, 2, lambda: flight.heartbeat(LOITER, True) and not points(mission, loiter),
+    ensure_for(mission, 2, lambda: flight.heartbeat(LOITER, True) and not navigation_frames(mission, loiter),
                'explicit native Loiter did not own the FC')
     third_course = 95
     mission.configure_leg(third_course)
@@ -539,8 +569,9 @@ def normal(mission):
     returned = native_command(mission, 'rtl', RTL, 'explicit_rtl')
     approach = actual_return(flight, returned)
     home_orbit = orbit(flight, RTL, returned)
-    need(not points(mission, returned), 'expired Guided navigation leaked into RTL')
+    need(not navigation_frames(mission, returned), 'expired Guided navigation leaked into RTL')
     return {'first_track': first_track, 'second_track': second_track, 'normal_handoff_s': resume['mono'] - pause['mono'],
+            'airspeed_update': changed, 'airspeed_samples': measured,
             'release_orbit': loiter_orbit, 'explicit_rtl_approach': approach, 'rtl_orbit': home_orbit}
 
 
@@ -549,7 +580,7 @@ def producer_loss(mission, invalid=False):
     mission.configure_leg(COURSE)
     mission.acquire()
     if invalid:
-        mark = mission.notify('PLANE_SPEED_UPDATE', 'speed=19')
+        mark = mission.notify('PLANE_SPEED_UPDATE', 'speed=29')
         mission.wait(4, lambda: mission.helm(mark, state='LATCHED', reason='input_out_of_envelope'),
                      'out-of-envelope stock speed did not latch authority')
         flight.event('out_of_envelope_speed', producer=mission.latest('DESIRED_SPEED', 'pHelmIvP', mark))
@@ -566,7 +597,7 @@ def producer_loss(mission, invalid=False):
             os.kill(helm['pid'], signal.SIGCONT)
             flight.event('producer_resumed', pid=helm['pid'])
     mission.wait(4, lambda: mission.producer(COURSE, HEIGHT, handed), 'producer did not resume normal fresh mail')
-    ensure_for(mission, 2, lambda: flight.heartbeat(LOITER, True) and not points(mission, handed),
+    ensure_for(mission, 2, lambda: flight.heartbeat(LOITER, True) and not navigation_frames(mission, handed),
                'returning producer mail reacquired control without an operator request')
     resumed = mission.acquire()
     mark = mission.notify('MAVMOOS_NAV_CONTROL', 'release')
@@ -578,31 +609,59 @@ def takeover(mission):
     flight = mission.flight
     mission.configure_leg(COURSE)
     mission.acquire()
-    mission.fault('hold_point')
-    held = mission.wait(4, lambda: points(mission, kinds='h'), 'next owned Guided target was not held by the wire fixture')
-    held = held[0][1]
+    fault_at = mission.fault('hold_point')
+    mission.notify('PLANE_COURSE_UPDATE', 'heading=100')
+    held, target = mission.wait(4, lambda: navigation_frames(mission, fault_at, 'h'),
+                                'next native Guided course was not held by the wire fixture')[0]
+    need(target.command == COURSE_OVER_GROUND and target.param2 == 100, 'fixture held the wrong course update')
     heartbeat = pilot_switch(flight, FBWA)
     mode_receipt(flight, 'pilot_takeover', heartbeat, 1)
     mark = mission.fault('release_point')
-    delivery = mission.wait(4, lambda: points(mission, mark, 'd'), 'held target was not delivered while external mode owned the FC')
-    delivered = delivery[0][0].at
+    delivery, _ = mission.wait(4, lambda: navigation_frames(mission, mark, 'd'),
+                               'held course was not delivered while external mode owned the FC')[0]
+    need(delivery.data == held.data, 'delayed bytes changed during takeover')
+    delivered = delivery.at
+    denial = mission.wait(2, lambda: next(command_acks(flight.codec, mission.trace_records(), target.command, delivered, 4),
+                                          None), 'FC accepted a delayed Guided course outside Guided')
     ensure_for(mission, 7, lambda: flight.heartbeat(FBWA, True), 'healthy pilot takeover did not survive watchdog interval')
-    need(not points(mission, heartbeat['mono']), 'old authority sent additional native navigation after pilot takeover')
-    need(not any(r['mavpackettype'] == 'POSITION_TARGET_GLOBAL_INT' and r['mono'] >= delivered and
-                 r['lat_int'] == held.x and r['lon_int'] == held.y for r in flight.monitor.messages),
-         'prior Guided target changed FC target outside Guided mode')
+    need(not navigation_frames(mission, heartbeat['mono']), 'old authority sent additional native navigation after pilot takeover')
     keepalive = [r.at for r, _ in watch_heartbeat(mission, heartbeat['mono'])]
     need(len(keepalive) >= 6 and max(b - a for a, b in zip(keepalive, keepalive[1:])) < 2,
          'healthy externally owned FC mode did not receive observed watchdog heartbeat')
-    flight.event('late_point_outside_guided', delivered=delivered, held_target=held.to_dict())
+    flight.event('late_guidance_outside_guided', delivered=delivered, held_target=target.to_dict(), ack=denial[1].to_dict())
     mission.fault('pass')
     hb = pilot_switch(flight, LOITER)
     mode_receipt(flight, 'pilot_loiter', hb, 1)
+    mission.configure_leg(COURSE)
     mission.acquire()
     mark = mission.notify('MAVMOOS_NAV_CONTROL', 'release')
     released(mission, mark, 'post_takeover_release')
     return {'late_target_delivered_mono': delivered, 'healthy_pilot_seconds': hb['mono'] - heartbeat['mono'],
             'watchdog_heartbeats_in_fbwa': len(keepalive)}
+
+
+def guidance_ack_loss(mission):
+    flight = mission.flight
+    mission.configure_leg(COURSE)
+    mission.acquire()
+    mission.fault('drop_course_ack')
+    mark = mission.notify('PLANE_COURSE_UPDATE', 'heading=100')
+    handed = released(mission, mark, 'guidance_ack_loss_handback')
+    attempts = navigation_frames(mission, mark)
+    need(len(attempts) == 1 and attempts[0][1].command == COURSE_OVER_GROUND and attempts[0][1].param2 == 100,
+         'missing course reply caused an extra send or affected another guidance axis')
+    sent = attempts[0][0].at
+    dropped = list(command_acks(flight.codec, mission.trace_records(), COURSE_OVER_GROUND, sent, kinds='i'))
+    need(len(dropped) == 1 and not list(command_acks(flight.codec, mission.trace_records(), COURSE_OVER_GROUND, sent)),
+         'fault did not withhold exactly one successful addressed course acknowledgement')
+    mission.fault('pass')
+    ensure_for(mission, 2, lambda: flight.heartbeat(LOITER, True) and not navigation_frames(mission, handed),
+               'fresh helm mail resumed control after the acknowledgement deadline')
+    mission.configure_leg(COURSE)
+    restored = mission.acquire()
+    released(mission, mission.notify('MAVMOOS_NAV_CONTROL', 'release'), 'post_guidance_ack_loss_release')
+    return {'request_mono': mark, 'sent_mono': sent, 'dropped_ack_mono': dropped[0][0].at,
+            'handback_mono': handed, 'fresh_acquire_mono': restored}
 
 
 def watchdog_loss(mission, kind):
@@ -627,7 +686,7 @@ def watchdog_loss(mission, kind):
                r.at < rtl['mono'] and m.get_type() == 'HEARTBEAT')
     gap = rtl['mono'] - last
     need(4.7 <= gap <= 6.65, f'watchdog RTL lacked expected 5-second watched-heartbeat gap ({gap:.3f}s)')
-    need(not points(mission, rtl['mono']), 'watchdog RTL did not fence old points')
+    need(not navigation_frames(mission, rtl['mono']), 'watchdog RTL did not fence old guidance')
     if kind != 'process':
         fault_code = {'rx': 'i', 'tx': 'o', 'handback': 'l'}[kind]
         need(any(r.disposition == fault_code and r.at >= mark for r in old_trace), 'requested directional fault was not witnessed')
@@ -638,7 +697,7 @@ def watchdog_loss(mission, kind):
     else:
         need(not any(r.at < rtl['mono'] for r, _ in watch_heartbeat(mission)),
              'restarted bridge renewed the watched heartbeat while prior Guided state was uncertain')
-        need(not any(r.at < rtl['mono'] for r, _ in points(mission)),
+        need(not any(r.at < rtl['mono'] for r, _ in navigation_frames(mission)),
              'restarted bridge inherited stale Guided targets')
     intermediate_loiter = transition['previous_mode'] == LOITER
     if intermediate_loiter:
@@ -649,7 +708,7 @@ def watchdog_loss(mission, kind):
     else:
         need(transition['previous_mode'] == GUIDED, 'watchdog transition did not follow the owned flight mode')
     approach = actual_return(flight, rtl['mono'])
-    ensure_for(mission, 2, lambda: flight.heartbeat(RTL, True) and not points(mission, rtl['mono']),
+    ensure_for(mission, 2, lambda: flight.heartbeat(RTL, True) and not navigation_frames(mission, rtl['mono']),
                'restored route reused old helm authority')
     flight.mode(LOITER)
     # The stock change-driven clear must be newly observed after an actual app
@@ -701,6 +760,8 @@ def exercise(mission, case):
         return producer_loss(mission, case == 'invalid')
     if case == 'takeover':
         return takeover(mission)
+    if case == 'guidance-ack-loss':
+        return guidance_ack_loss(mission)
     if case.startswith('loss-'):
         return watchdog_loss(mission, case.removeprefix('loss-'))
     return passive(mission, case == 'shadow')

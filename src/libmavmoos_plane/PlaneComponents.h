@@ -10,8 +10,7 @@
 
 namespace mavmoos::runtime::plane {
 inline constexpr unsigned rtl_mode=11,loiter_mode=12,guided_mode=15;
-inline constexpr double cruise_ground_intent=22.0,lookahead_m=300.0;
-inline constexpr double home_radius_m=1200.0,turn_reserve_m=120.0;
+inline constexpr double cruise_ground_intent=22.0;
 inline constexpr double minimum_target_height_m=45.0,maximum_target_height_m=120.0;
 inline constexpr double airspeed_age_limit=1.5;
 

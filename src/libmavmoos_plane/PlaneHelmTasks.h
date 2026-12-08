@@ -21,6 +21,7 @@ public:
   void afterHelm(Plugin& helm);
   void onReset(const std::string& reason);
   bool busy() const {return m_task.has_value();}
+  std::optional<double> airspeedIntent() const {return m_airspeed_intent;}
   std::optional<double> deadline() const;
 
 private:
@@ -61,6 +62,7 @@ private:
   std::set<std::string>& m_history;
   std::set<std::string> m_configured;
   std::optional<Task> m_task;
+  std::optional<double> m_airspeed_intent;
   std::string m_helm_phase="DISABLED";
   std::string m_helm_source="pHelmIvP";
   double m_floor=0,m_last_now=0,m_consent_at=-1;

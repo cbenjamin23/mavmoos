@@ -22,7 +22,7 @@ from flight_fixture import MOOS_PIN, PIN, Flight, json_data, need, now, revision
 sys.path.insert(0, str(ROOT / 'tests/plane_faults'))
 from plane_firmware import AUTOLAND_MANIFEST_PATH, MANIFEST_PATH, verify_inputs, verify_parameters
 
-CASES = ('prelude', 'rx-only', 'shadow', 'normal', 'silence', 'invalid', 'takeover',
+CASES = ('prelude', 'rx-only', 'shadow', 'normal', 'silence', 'invalid', 'takeover', 'guidance-ack-loss',
          'loss-rx', 'loss-tx', 'loss-handback', 'loss-process', 'lifecycle', 'native-autoland',
          'operator-nudges', 'helm-tasks', 'approach-takeover', 'autonomy-survey', 'helm-mode-stress')
 LIFECYCLE_CASES = ('lifecycle', 'native-autoland', 'approach-takeover')

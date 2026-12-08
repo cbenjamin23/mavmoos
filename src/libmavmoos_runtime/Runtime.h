@@ -191,6 +191,8 @@ private:
   void queuePlaneHandback();
   void trackPlaneMode(const CommandRequest&,bool acquisition,bool accepted);
   void flushPlanePoint(const NavigationTarget&,uint64_t authority);
+  void flushPlaneGuidance(const NavigationTarget&,uint64_t authority);
+  void observePlaneGuidanceAck(const mavlink_message_t&,double effective_at,double read_at);
   void appendPlaneStatus(std::ostream&) const;
   bool parameterEligible(const ParameterRequest&) const;
   bool missionEligible(const MissionRequest&) const;
@@ -422,7 +424,18 @@ private:
       double until=0,sent_at=-1;
       bool internal=false,queued=false,attempted=false;
     };
+    struct GuidanceSetpoint {
+      double value,sent_at;
+    };
+    struct GuidancePending {
+      std::size_t axis;
+      GuidanceSetpoint setpoint;
+      double deadline;
+    };
     std::optional<Target> awaiting,verified;
+    std::array<std::optional<GuidanceSetpoint>,3> guidance;
+    std::optional<GuidancePending> guidance_pending;
+    uint64_t guidance_ack_count=0;
     std::optional<std::pair<int32_t,int32_t>> hover_hold;
     std::optional<Transition> transition;
     std::string handback="IDLE";

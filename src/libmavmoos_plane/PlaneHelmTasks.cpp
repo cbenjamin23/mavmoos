@@ -1,5 +1,6 @@
 #include "ControlReplayService.h"
 #include "PlaneHelmTasks.h"
+#include "PlaneOperationPolicy.h"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -247,6 +248,7 @@ void HelmTasks::onReset(const std::string& reason)
   finish("CANCELLED",reason.c_str(),nullptr);
   m_floor=std::max(m_floor,now());m_last_now=now();m_consent_at=-1;m_helm_phase="LATCHED";
   m_initialized=false;
+  m_airspeed_intent.reset();
 }
 
 void HelmTasks::releaseHelm(Plugin& helm)
@@ -292,13 +294,22 @@ bool HelmTasks::sendCommand(const CommandRequest& request) {return m_host.sendCo
 bool HelmTasks::acquireNavigation(const std::string& id)
 {
   if(m_task&&(m_consent_at!=now()||!acquisitionFitsDeadline()))return false;
-  return m_host.acquireNavigation(id);
+  if(!m_host.acquireNavigation(id))return false;
+  m_airspeed_intent.reset();
+  return true;
 }
-void HelmTasks::revokeNavigation(const std::string& reason) {m_host.revokeNavigation(reason);}
+void HelmTasks::revokeNavigation(const std::string& reason)
+{
+  m_airspeed_intent.reset();
+  m_host.revokeNavigation(reason);
+}
 bool HelmTasks::navigation(const NavigationTarget& target)
 {
   auto bounded=target;bounded.expires=bound(target.expires);
-  return bounded.expires>now()&&m_host.navigation(bounded);
+  if(bounded.expires<=now()||!m_host.navigation(bounded))return false;
+  if(!m_airspeed_intent||std::abs(target.speed-*m_airspeed_intent)>=helm_airspeed_step)
+    m_airspeed_intent=target.speed;
+  return true;
 }
 bool HelmTasks::navigationGranted() const {return m_host.navigationGranted();}
 bool HelmTasks::controlBusy() const {return m_host.controlBusy();}

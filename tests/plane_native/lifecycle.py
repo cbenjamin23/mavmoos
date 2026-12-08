@@ -2,7 +2,7 @@
 import math
 
 from control_workflow import (fields, matches, distance, ensure_for, pilot_switch, packet_frames,
-                              fault_tap, COURSE, HEIGHT, FBWA)
+                              fault_tap, COURSE, HEIGHT, FBWA, GUIDANCE)
 from flight_fixture import GUIDED, LOITER, ground_speed, need, now
 
 AUTO = 10
@@ -92,7 +92,7 @@ def interrupt_approach(mission, land_at, independent_mode):
     need(fields(cancelled)['reason'] == 'host_execution_fenced', 'pilot takeover did not fence landing')
     marker = mission.out / 'recovery/auto-may-continue'
     need(marker.is_file(), 'interrupted landing did not retain its recovery marker')
-    forbidden_commands = {176, 192, 224, 300, 400}
+    forbidden_commands = {176, 192, 224, 300, 400, *GUIDANCE}
 
     def is_late_effect(record, message):
         return record.at >= takeover['mono'] and record.disposition == 'T' and (
@@ -168,7 +168,8 @@ def exercise_lifecycle(mission, *, approach_takeover=False):
 
     producer = mission.configure_leg(COURSE, HEIGHT)
     helm_mark = mission.acquire(COURSE, HEIGHT)
-    paired_helm = mission.wait(6, lambda: mission.target(COURSE, HEIGHT, helm_mark), 'stock helm target not read back')
+    paired_helm = mission.guidance(COURSE, HEIGHT, helm_mark)
+    need(paired_helm is not None, 'stock helm command acknowledgements missing')
     release = mission.notify('MAVMOOS_NAV_CONTROL', 'release')
     mission.wait(10, lambda: flight.heartbeat(LOITER, True, release) and mission.runtime(plane_handback='CONFIRMED'),
                  'native Loiter and bridge confirmation missing after helm release')

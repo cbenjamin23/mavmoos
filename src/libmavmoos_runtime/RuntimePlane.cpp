@@ -10,6 +10,12 @@ namespace mavmoos::runtime {
 namespace {
 constexpr unsigned loiter=12, guided=15, rtl=11;
 constexpr double handback_window=3., target_readback_window=2., point_period=1.;
+constexpr double guidance_ack_window=.8, guidance_update_period=.5;
+enum GuidanceAxis : std::size_t { Course,Airspeed,Altitude };
+constexpr std::array<uint16_t,3> guidance_commands{
+  MAV_CMD_GUIDED_CHANGE_HEADING,MAV_CMD_GUIDED_CHANGE_SPEED,MAV_CMD_GUIDED_CHANGE_ALTITUDE
+};
+constexpr std::array<double,3> guidance_change{2.,plane::helm_airspeed_step,1.};
 struct ProfileParameter { const char* name; uint8_t type; float value; };
 constexpr ProfileParameter plane_parameters[]={
   {"Q_ENABLE",MAV_PARAM_TYPE_INT8,0},
@@ -191,7 +197,8 @@ bool Runtime::planeHeartbeatEligible() const
   if(hover&&quadPlaneHoverSettling())return true;
   if(!flightReady(true)) return false;
   if(m_nav_permission)
-    return m_now<m_plane.intent_until && (!m_plane.awaiting || m_now<m_plane.awaiting->verify_until);
+    return m_now<m_plane.intent_until && (!m_plane.awaiting || m_now<m_plane.awaiting->verify_until) &&
+      (!m_plane.guidance_pending || m_now<m_plane.guidance_pending->deadline);
   return m_resume_until>m_now && planeResumeAllowed();
 }
 
@@ -270,6 +277,8 @@ void Runtime::observePlaneMessage(const mavlink_message_t& msg,double at,double 
     refreshPlaneAuthority();
   } else if(hover&&msg.msgid==MAVLINK_MSG_ID_TUNNEL) {
     observeQuadPlaneHoverAdapter(msg,at);
+  } else if(!quadplane&&msg.msgid==MAVLINK_MSG_ID_COMMAND_ACK) {
+    observePlaneGuidanceAck(msg,at,read_at);
   } else if(!quadplane&&msg.msgid==MAVLINK_MSG_ID_MISSION_CURRENT&&at>m_plane.mission_cursor_at&&fresh(at,2)) {
     mavlink_mission_current_t cursor{};
     mavlink_msg_mission_current_decode(&msg,&cursor);
@@ -307,6 +316,23 @@ void Runtime::observePlaneMessage(const mavlink_message_t& msg,double at,double 
   }
 }
 
+void Runtime::observePlaneGuidanceAck(const mavlink_message_t& msg,double at,double read_at)
+{
+  const auto& pending=m_plane.guidance_pending;
+  if(!pending||!m_nav_permission||m_vehicle.mode!=guided||m_now>=pending->deadline||
+     read_at<=pending->setpoint.sent_at||at<pending->setpoint.sent_at-.15||!fresh(at,guidance_ack_window)) return;
+  mavlink_command_ack_t ack{};
+  mavlink_msg_command_ack_decode(&msg,&ack);
+  if(ack.command!=guidance_commands[pending->axis]||ack.target_system!=245||ack.target_component!=191||
+     ack.result!=MAV_RESULT_ACCEPTED) return;
+  // ACKs carry the command ID only. Keep one pending guidance command and
+  // require measured state for a normal pause. A denial cannot identify a
+  // particular update and cannot extend the original acknowledgement window.
+  m_plane.guidance[pending->axis]=pending->setpoint;
+  m_plane.guidance_pending.reset();
+  ++m_plane.guidance_ack_count;
+}
+
 bool Runtime::planeExplicitModeAllowed(const CommandRequest& r) const
 {
   if(!m_plane.heartbeat_started||!planeProfileReady()||m_plane.transition||!flightReady(false))return false;
@@ -329,7 +355,9 @@ bool Runtime::planeArmAllowed(const CommandRequest& r) const
 bool Runtime::planeSpeedAllowed(const CommandRequest& r) const
 {
   return plane::speedCommand(r)&&planeProfileReady()&&m_plane.heartbeat_started&&m_plane.guided_confirmed&&
-    !m_plane.transition&&m_nav_permission&&m_now<m_plane.intent_until&&flightReady(true);
+    !m_plane.transition&&m_nav_permission&&m_now<m_plane.intent_until&&flightReady(true)&&
+    (m_plane.verified||m_plane.guidance[Airspeed])&&
+    (!m_plane.guidance_pending||m_plane.guidance_pending->axis!=Airspeed);
 }
 
 bool Runtime::planeMissionEntry(const std::vector<MissionItem>& items) const
@@ -447,9 +475,18 @@ bool Runtime::planeModeHandoffEligible(const CommandRequest& r,bool acquisition)
 
 bool Runtime::planeResumeAllowed() const
 {
-  return planeProfileReady() && m_plane.heartbeat_started && m_plane.guided_confirmed && m_plane.verified &&
-    fresh(m_plane.verified->verified_at,.75) && !m_plane.awaiting && !m_plane.transition &&
-    m_vehicle.mode==guided && flightReady(true) &&
+  if(!planeProfileReady()||!m_plane.heartbeat_started||!m_plane.guided_confirmed||m_plane.transition||
+     m_vehicle.mode!=guided||!flightReady(true)) return false;
+  const auto& course=m_plane.guidance[Course];
+  const auto& height=m_plane.guidance[Altitude];
+  if(planeProfile()&&course&&height&&m_plane.guidance[Airspeed]&&!m_plane.guidance_pending) {
+    const auto& v=m_vehicle;
+    const double track=std::atan2(v.east_velocity,v.north_velocity)*180./std::acos(-1.);
+    return v.position_at>std::max(course->sent_at,height->sent_at)&&
+      std::hypot(v.north_velocity,v.east_velocity)>=12&&std::abs(std::remainder(track-course->value,360.))<=25&&
+      std::abs(v.relative_height-height->value)<=11&&plane::courseWithinEnvelope(v,course->value);
+  }
+  return m_plane.verified&&fresh(m_plane.verified->verified_at,.75)&&!m_plane.awaiting&&
     (!quadPlaneHoverProfile()||(quadPlaneHoverAdapterReady(true)&&m_now<m_plane.hover_lease_until));
 }
 
@@ -462,6 +499,8 @@ void Runtime::planPlaneHandback(const std::string& reason,bool owned)
   m_plane.acquire_sent_at=-1;
   m_plane.awaiting.reset();
   m_plane.verified.reset();
+  m_plane.guidance={};
+  m_plane.guidance_pending.reset();
   m_plane.hover_hold.reset();
   m_plane.hover_lease_until=0;
   if(!owned || !guided_owned || m_plane.transition || reason=="connection_lost" ||
@@ -529,6 +568,8 @@ void Runtime::refreshPlaneAuthority()
     revokeNavigation("plane_producer_or_acquisition_expired");
   else if(m_plane.awaiting && m_now>=m_plane.awaiting->verify_until)
     revokeNavigation("plane_target_unconfirmed");
+  else if(m_plane.guidance_pending&&m_now>=m_plane.guidance_pending->deadline)
+    revokeNavigation("plane_guidance_unacknowledged");
   else if(m_resume_until>0 && (m_now>=m_resume_until || !planeResumeAllowed()))
     revokeNavigation("handoff_window_or_target_expired");
   if(m_plane.transition) {
@@ -553,6 +594,7 @@ void Runtime::refreshPlaneAuthority()
 
 void Runtime::flushPlanePoint(const NavigationTarget& n,uint64_t authority)
 {
+  if(planeProfile()&&n.kind==NavigationKind::CourseSpeed) {flushPlaneGuidance(n,authority);return;}
   if(quadPlaneHoverProfile()) {flushQuadPlaneHoverPoint(n,authority);return;}
   const auto live=[this,n,authority] {
     return authority==m_authority_revision && m_nav_permission && m_plane.guided_confirmed && !m_plane.transition &&
@@ -579,6 +621,73 @@ void Runtime::flushPlanePoint(const NavigationTarget& n,uint64_t authority)
     m_now+target_readback_window,altitude,0};
 }
 
+void Runtime::flushPlaneGuidance(const NavigationTarget& n,uint64_t authority)
+{
+  const auto live=[this,&n,authority] {
+    return authority==m_authority_revision&&m_nav_permission&&m_plane.guided_confirmed&&!m_plane.transition&&
+      m_plane.heartbeat_started&&planeProfileReady()&&m_now<n.expires&&flightReady(true);
+  };
+  if(!live()||m_plane.awaiting) return;
+  const double course=std::fmod(n.course,360.);
+  const auto& active_course=m_plane.guidance[Course];
+  if(!plane::courseWithinEnvelope(m_vehicle,course)||
+     (active_course&&!plane::courseWithinEnvelope(m_vehicle,active_course->value))) {
+    revokeNavigation("plane_course_outside_envelope");
+    return;
+  }
+  if(m_plane.guidance_pending) return;
+
+  // A heading update resets the FC's course controller integrator. Send
+  // changed setpoints only, and let each axis get its first update promptly.
+  const std::array<double,3> values{course,n.speed,n.height};
+  std::optional<std::size_t> next;
+  double oldest=m_now;
+  for(std::size_t axis=0;axis<values.size();++axis) {
+    // The operator can temporarily change airspeed within the same grant.
+    if(axis==Airspeed&&!m_command_leases.empty()) continue;
+    const auto& prior=m_plane.guidance[axis];
+    if(!prior) { next=axis; break; }
+    const double delta=values[axis]-prior->value;
+    const double change=std::abs(axis==Course?std::remainder(delta,360.):delta);
+    if(change>=guidance_change[axis]&&m_now-prior->sent_at>=guidance_update_period&&prior->sent_at<oldest) {
+      next=axis;
+      oldest=prior->sent_at;
+    }
+  }
+  if(!next) return;
+  const auto axis=*next;
+  mavlink_command_int_t command{};
+  command.command=guidance_commands[axis];
+  command.target_system=1;
+  command.target_component=1;
+  command.frame=axis==Altitude?MAV_FRAME_GLOBAL_RELATIVE_ALT_INT:MAV_FRAME_GLOBAL;
+  if(axis==Altitude) {
+    // pArduBridge uses zero here. Plane then supplies the full height
+    // error to its normal altitude controller instead of a per-tick step.
+    command.z=static_cast<float>(values[axis]);
+  } else {
+    command.param1=axis==Course?static_cast<float>(HEADING_TYPE_COURSE_OVER_GROUND):static_cast<float>(SPEED_TYPE_AIRSPEED);
+    command.param2=axis==Course?std::fmod(static_cast<float>(values[axis]),360.f):static_cast<float>(values[axis]);
+    command.param3=axis==Course?10:plane::guided_speed_rate;
+  }
+  mavlink_message_t message{};
+  mavlink_msg_command_int_encode_status(245,191,&m_codec,&message,&command);
+  const auto eligible=[&] {
+    return live()&&!m_plane.guidance_pending&&plane::courseWithinEnvelope(m_vehicle,course)&&
+      (!active_course||plane::courseWithinEnvelope(m_vehicle,active_course->value))&&
+      (axis!=Airspeed||m_command_leases.empty());
+  };
+  if(!sampleClock()||!eligible())return;
+  if(!send(message,n.expires,eligible)) {
+    if(authority==m_authority_revision) revokeNavigation("plane_guidance_socket_failed");
+    return;
+  }
+  if(authority!=m_authority_revision) return;
+  ++m_nav_accepted;
+  m_plane.guidance_pending=PlaneState::GuidancePending{axis,{values[axis],m_now},
+    std::min(n.expires,m_now+guidance_ack_window)};
+}
+
 void Runtime::appendPlaneStatus(std::ostream& s) const
 {
   if(!planeGuidanceProfile()) return;
@@ -591,6 +700,12 @@ void Runtime::appendPlaneStatus(std::ostream& s) const
     <<",plane_guided_confirmed="<<m_plane.guided_confirmed
     <<",plane_target="<<(m_plane.awaiting?"AWAIT_READBACK":m_plane.verified?"VERIFIED":"NONE")
     <<",plane_targets_verified="<<m_plane.verified_count<<",plane_handback="<<m_plane.handback;
+  if(planeProfile()) {
+    const bool complete=std::all_of(m_plane.guidance.begin(),m_plane.guidance.end(),
+      [](const auto& field){return field.has_value();});
+    s<<",plane_guidance="<<(m_plane.guidance_pending?"AWAIT_ACK":complete?"ACKNOWLEDGED":"INCOMPLETE")
+     <<",plane_guidance_acks="<<m_plane.guidance_ack_count;
+  }
   if(quadPlaneHelmProfile())
     s<<",quadplane_phase="<<quadPlanePhase()<<",quadplane_forward_helm="<<(!quadPlaneHoverProfile()&&planeProfileReady());
   if(quadPlaneHoverProfile())

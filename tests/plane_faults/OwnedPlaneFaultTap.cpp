@@ -23,7 +23,7 @@ constexpr std::size_t datagram_limit = 4096;
 constexpr std::size_t header_size = 19;
 constexpr uint64_t hold_limit_ns = 60ULL * 1000000000;
 
-enum class Mode { Invalid, Pass, DropRx, DropTx, DropLoiter, HoldPoint, ReleasePoint, DropModeAck, DropTakeoffAck, DropRtlAck, ExitBeforeTakeoff, HoldHover, DropHover };
+enum class Mode { Invalid, Pass, DropRx, DropTx, DropLoiter, HoldPoint, ReleasePoint, DropModeAck, DropTakeoffAck, DropRtlAck, DropCourseAck, ExitBeforeTakeoff, HoldHover, DropHover };
 enum class Command { Other, Loiter, Point, Takeoff };
 
 uint16_t port(const char* key)
@@ -84,6 +84,7 @@ Mode readMode(const char* path)
   if(value == "drop_mode_ack\n") return Mode::DropModeAck;
   if(value == "drop_takeoff_ack\n") return Mode::DropTakeoffAck;
   if(value == "drop_rtl_ack\n") return Mode::DropRtlAck;
+  if(value == "drop_course_ack\n") return Mode::DropCourseAck;
   if(value == "exit_before_takeoff\n") return Mode::ExitBeforeTakeoff;
   if(value == "hold_hover\n") return Mode::HoldHover;
   if(value == "drop_hover\n") return Mode::DropHover;
@@ -143,8 +144,9 @@ Command command(const void* data, std::size_t size)
   if(decoded.msgid == MAVLINK_MSG_ID_COMMAND_INT) {
     mavlink_command_int_t request{};
     mavlink_msg_command_int_decode(&decoded, &request);
-    if(request.target_system == 1 && request.target_component == 1 && request.command == MAV_CMD_DO_REPOSITION &&
-       request.frame == MAV_FRAME_GLOBAL_RELATIVE_ALT_INT && request.param2 == 0)
+    if(request.target_system == 1 && request.target_component == 1 &&
+       ((request.command == MAV_CMD_DO_REPOSITION && request.frame == MAV_FRAME_GLOBAL_RELATIVE_ALT_INT &&
+         request.param2 == 0) || request.command == MAV_CMD_GUIDED_CHANGE_HEADING))
       return Command::Point;
   }
   return Command::Other;
@@ -217,6 +219,7 @@ public:
           (mode == Mode::DropHover && hoverPacket(data, result, true)) ||
           (mode == Mode::DropModeAck && addressedAck(data, result, MAV_CMD_DO_SET_MODE)) ||
           (mode == Mode::DropTakeoffAck && addressedAck(data, result, MAV_CMD_NAV_TAKEOFF)) ||
+          (mode == Mode::DropCourseAck && addressedAck(data, result, MAV_CMD_GUIDED_CHANGE_HEADING)) ||
           (mode == Mode::DropRtlAck && addressedAck(data, result, MAV_CMD_NAV_RETURN_TO_LAUNCH));
         // Consume exactly one kernel datagram. Do not invent EAGAIN and falsely
         // certify an empty socket queue before the receiver really drains it.

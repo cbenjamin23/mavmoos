@@ -10,43 +10,15 @@
 
 namespace mavmoos::runtime::plane {
 namespace {
-constexpr double pi=3.14159265358979323846,radians=pi/180.,earth_radius_m=6371000.;
 constexpr double minimum_height_m=35.,maximum_height_m=160.;
 constexpr double minimum_airspeed_mps=10.,maximum_airspeed_mps=35.;
 constexpr unsigned required_ekf=EKF_ATTITUDE|EKF_VELOCITY_HORIZ|EKF_VELOCITY_VERT|
   EKF_POS_HORIZ_ABS|EKF_POS_VERT_ABS;
 constexpr unsigned invalid_ekf=EKF_CONST_POS_MODE|EKF_UNINITIALIZED|EKF_GPS_GLITCHING;
 
-struct Point { double lat,lon; };
-
 bool fresh(double at,double now,double limit)
 {
   return std::isfinite(at)&&std::isfinite(now)&&at>0&&now>=at&&now-at<=limit;
-}
-
-bool valid(Point p)
-{
-  return std::isfinite(p.lat)&&std::isfinite(p.lon)&&std::abs(p.lat)<90&&std::abs(p.lon)<=180;
-}
-
-double separation(Point from,Point to)
-{
-  const double lat1=from.lat*radians,lat2=to.lat*radians;
-  const double dlon=std::remainder(to.lon-from.lon,360.)*radians;
-  const double sin_lat=std::sin((lat2-lat1)/2),sin_lon=std::sin(dlon/2);
-  const double haversine=sin_lat*sin_lat+std::cos(lat1)*std::cos(lat2)*sin_lon*sin_lon;
-  return 2*earth_radius_m*std::asin(std::sqrt(std::clamp(haversine,0.,1.)));
-}
-
-Point lookahead(Point from,double course)
-{
-  const double angle=lookahead_m/earth_radius_m;
-  const double lat1=from.lat*radians,bearing=course*radians;
-  const double lat2=std::asin(std::clamp(std::sin(lat1)*std::cos(angle)+
-    std::cos(lat1)*std::sin(angle)*std::cos(bearing),-1.,1.));
-  const double delta_lon=std::atan2(std::sin(bearing)*std::sin(angle)*std::cos(lat1),
-    std::cos(angle)-std::sin(lat1)*std::sin(lat2));
-  return {lat2/radians,std::remainder(from.lon+delta_lon/radians,360.)};
 }
 
 bool atOrAfter(const MessageTime& candidate,const MessageTime& previous)
@@ -233,7 +205,8 @@ bool Backend::helmFieldAllowed(unsigned index,double value) const
 {
   if(!std::isfinite(value))return false;
   if(index==0)return value>=0&&value<=360;
-  if(index==1)return std::abs(value-cruise_ground_intent)<=.05;
+  if(index==1)return m_quadplane?std::abs(value-cruise_ground_intent)<=.05:
+    value>=operator_min_airspeed&&value<=operator_max_airspeed;
   return index==2&&value>=minimum_target_height_m&&value<=maximum_target_height_m;
 }
 
@@ -265,6 +238,8 @@ std::optional<ControlFrame> Backend::navigationFrame(const NavigationTarget& tar
 {
   if(!navigationInputAllowed(target)||!std::isfinite(target.expires)||target.expires<=now||
      !flightReady(v,now,true))return std::nullopt;
+  // The conventional live helm uses three Guided commands through RuntimePlane.
+  if(target.kind==NavigationKind::CourseSpeed&&!m_quadplane)return std::nullopt;
   if(target.kind==NavigationKind::GlobalPosition&&!directTargetAllowed(target,v))return std::nullopt;
   const Point point=target.kind==NavigationKind::GlobalPosition?Point{target.latitude,target.longitude}:
     lookahead({v.latitude,v.longitude},target.course);

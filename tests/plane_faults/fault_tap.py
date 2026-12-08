@@ -9,7 +9,7 @@ import tempfile
 import time
 
 
-MODES = frozenset(('pass', 'drop_rx', 'drop_tx', 'drop_loiter', 'hold_point', 'release_point', 'drop_mode_ack', 'exit_before_takeoff', 'hold_hover', 'drop_hover',
+MODES = frozenset(('pass', 'drop_rx', 'drop_tx', 'drop_loiter', 'hold_point', 'release_point', 'drop_mode_ack', 'drop_course_ack', 'exit_before_takeoff', 'hold_hover', 'drop_hover',
                    'drop_takeoff_ack', 'drop_rtl_ack'))
 HEADER = struct.Struct('<4scHHHQ')
 TRACE_LIMIT = 16 * 1024 * 1024

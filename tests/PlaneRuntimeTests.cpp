@@ -55,7 +55,8 @@ public:
   {
     heartbeat(mode);
     mavlink_message_t packet{};
-    mavlink_msg_global_position_int_pack(1,1,&packet,1,430000000,-710000000,200000+relative_mm,relative_mm,2200,0,0,0);
+    mavlink_msg_global_position_int_pack(1,1,&packet,1,430000000,-710000000,200000+relative_mm,relative_mm,
+      north_cmps,east_cmps,0,0);
     runtime.message(packet,clock);
     const float q[]{1,0,0,0};
     mavlink_msg_home_position_pack(1,1,&packet,430000000,-710000000,200000,0,0,0,q,0,0,0,0);
@@ -63,7 +64,7 @@ public:
     mavlink_msg_ekf_status_report_pack(1,1,&packet,55,.1,.1,.1,.1,0,0);
     runtime.message(packet,clock);
     runtime.message(state(),clock);
-    runtime.message(sensor(),clock);
+    runtime.message(sensor(airspeed_mps),clock);
   }
 
   void step(double delta=.05)
@@ -78,14 +79,14 @@ public:
     runtime.mail({key,value,source,0,clock,clock,false});
   }
 
-  void helm(double course=90)
+  void helm(double course=90,double speed=22,double altitude=75)
   {
     const std::string source="pHelmIvP";
     text("IVPHELM_STATE","DRIVE",source);
     text("IVPHELM_ALLSTOP","clear",source);
     runtime.mail({"DESIRED_HEADING","",source,course,clock,clock,true});
-    runtime.mail({"DESIRED_SPEED","",source,22,clock,clock,true});
-    runtime.mail({"DESIRED_ALTITUDE","",source,75,clock,clock,true});
+    runtime.mail({"DESIRED_SPEED","",source,speed,clock,clock,true});
+    runtime.mail({"DESIRED_ALTITUDE","",source,altitude,clock,clock,true});
   }
 
   bool commandResult(const std::string& id,const std::string& status) const
@@ -149,9 +150,38 @@ public:
 
   mavlink_command_int_t point()
   {
-    require(runtime.navigation(intent(clock+1.2)),"fresh Plane intent rejected");
+    require(runtime.navigation(positionTarget(clock+1.2)),"fresh Plane point rejected");
     step(.15);
     return lastPoint();
+  }
+
+  NavigationTarget positionTarget(double expires) const
+  {
+    auto target=intent(expires);
+    target.kind=NavigationKind::GlobalPosition;
+    target.latitude=43.001;
+    target.longitude=-71.;
+    return target;
+  }
+
+  std::vector<mavlink_command_int_t> guidance() const
+  {
+    std::vector<mavlink_command_int_t> commands;
+    for(const auto& packet:sent) {
+      if(packet.msgid!=MAVLINK_MSG_ID_COMMAND_INT)continue;
+      mavlink_command_int_t command{};
+      mavlink_msg_command_int_decode(&packet,&command);
+      if(command.command!=MAV_CMD_DO_REPOSITION)commands.push_back(command);
+    }
+    return commands;
+  }
+
+  void acknowledge(uint16_t command,uint8_t result=MAV_RESULT_ACCEPTED,uint8_t system=1,uint8_t target=191)
+  {
+    clock+=.01;
+    mavlink_message_t packet{};
+    mavlink_msg_command_ack_pack(system,1,&packet,command,result,0,0,245,target);
+    runtime.message(packet,clock);
   }
 
   mavlink_command_int_t lastPoint() const
@@ -199,6 +229,8 @@ public:
   double clock=10;
   unsigned mode=plane::loiter_mode;
   int32_t relative_mm=75000;
+  int16_t north_cmps=2200,east_cmps=0;
+  float airspeed_mps=22;
   Runtime runtime;
 };
 
@@ -289,7 +321,7 @@ void testHandoff(const char* path)
   require(rig.has("resume_permit=true")&&rig.count(MAVLINK_MSG_ID_COMMAND_INT)==1,
     "fresh telemetry disrupted a normal pause or emitted a point");
   require(rig.runtime.resumeNavigation("resume"),"same-mode fresh resume rejected");
-  require(rig.runtime.navigation(intent(rig.clock+.9)),"fresh intent after resume rejected");
+  require(rig.runtime.navigation(rig.positionTarget(rig.clock+.9)),"fresh point after resume rejected");
   rig.runtime.revokeNavigation("operator_release");
   rig.step();
   require(rig.countMode(plane::loiter_mode)==1&&rig.count(MAVLINK_MSG_ID_COMMAND_INT)==1,
@@ -325,7 +357,7 @@ void testLossAndFinalGate(const char* path)
   loss.point();
   for(int i=0;i<22;++i) {
     if(loss.runtime.navigationGranted())
-      require(loss.runtime.navigation(intent(loss.clock+1.3,90)),"new input was rejected before loss");
+      require(loss.runtime.navigation(loss.positionTarget(loss.clock+1.3)),"new input was rejected before loss");
     loss.step(.1);
   }
   require(loss.count(MAVLINK_MSG_ID_COMMAND_INT)==1&&loss.countMode(plane::loiter_mode)==1,
@@ -352,34 +384,163 @@ void testLossAndFinalGate(const char* path)
 
   Rig expiry(path);
   expiry.qualify();expiry.acquire();
-  require(expiry.runtime.navigation(intent(expiry.clock+.2)),"short test intent rejected");
+  require(expiry.runtime.navigation(intent(expiry.clock+.2)),"short live helm intent rejected");
   expiry.before_send=[&](const mavlink_message_t& packet){
     if(packet.msgid==MAVLINK_MSG_ID_COMMAND_INT) expiry.clock+=.2;
   };
   expiry.step(.11);
   require(expiry.count(MAVLINK_MSG_ID_COMMAND_INT)==0&&!expiry.runtime.navigationGranted(),
-    "expired point crossed the last socket check");
+    "expired live helm command crossed the last socket check");
 }
 
-void acquireFromStockMail(Rig& rig)
+void acquireFromStockMail(Rig& rig,double speed=22)
 {
   const auto requests=rig.countMode(plane::guided_mode);
-  const auto points=rig.count(MAVLINK_MSG_ID_COMMAND_INT);
+  const auto commands=rig.count(MAVLINK_MSG_ID_COMMAND_INT);
   rig.helm();
   rig.clock+=.01;
   rig.text("MAVMOOS_NAV_CONTROL","acquire");
   rig.step();
   require(rig.countMode(plane::guided_mode)==requests+1 &&
-          rig.count(MAVLINK_MSG_ID_COMMAND_INT)==points,
+          rig.count(MAVLINK_MSG_ID_COMMAND_INT)==commands,
           "explicit stock acquisition did not send only the Guided mode request");
   rig.mode=plane::guided_mode;
   rig.step();
-  require(rig.has("plane_guided_confirmed=1") && rig.count(MAVLINK_MSG_ID_COMMAND_INT)==points,
-          "pre-acquisition stock fields produced a point after Guided");
+  require(rig.has("plane_guided_confirmed=1") && rig.count(MAVLINK_MSG_ID_COMMAND_INT)==commands,
+          "pre-acquisition stock fields produced guidance after Guided");
   rig.clock+=.01;
-  rig.helm();
+  rig.helm(90,speed);
   rig.step(.15);
-  require(rig.count(MAVLINK_MSG_ID_COMMAND_INT)==points+1,"fresh stock helm fields did not produce a point");
+  const auto guidance=rig.guidance();
+  require(rig.count(MAVLINK_MSG_ID_COMMAND_INT)==commands+1&&
+    guidance.back().command==MAV_CMD_GUIDED_CHANGE_HEADING,"fresh stock helm fields did not produce direct course guidance");
+}
+
+void testLiveHelmGuidance(const char* path)
+{
+  Rig rig(path);
+  rig.north_cmps=0;
+  rig.east_cmps=2200;
+  rig.qualify();
+  acquireFromStockMail(rig,19);
+  const auto course=rig.guidance().back();
+  require(course.frame==MAV_FRAME_GLOBAL&&course.target_system==1&&course.target_component==1&&
+    course.param1==HEADING_TYPE_COURSE_OVER_GROUND&&course.param2==90&&course.param3==10,
+    "helm course did not map to the native course-over-ground command");
+  require(!rig.runtime.suspendNavigation(rig.clock+1),"partially sent guidance admitted a normal pause");
+  rig.acknowledge(course.command,MAV_RESULT_ACCEPTED,2);
+  rig.acknowledge(course.command,MAV_RESULT_ACCEPTED,1,0);
+  rig.acknowledge(MAV_CMD_GUIDED_CHANGE_SPEED);
+  rig.acknowledge(course.command,MAV_RESULT_DENIED);
+  rig.step();
+  require(rig.guidance().size()==1&&rig.has("plane_guidance_acks=0"),
+    "unrelated or denied reply advanced live course guidance");
+  rig.acknowledge(course.command);
+  rig.helm(90,19);
+  rig.step(.12);
+  const auto speed=rig.guidance().back();
+  require(speed.command==MAV_CMD_GUIDED_CHANGE_SPEED&&speed.param1==SPEED_TYPE_AIRSPEED&&
+    speed.param2==19&&speed.param3==plane::guided_speed_rate,"helm speed did not map to a variable airspeed target");
+  rig.acknowledge(speed.command);
+  rig.helm(90,19);
+  rig.step(.12);
+  const auto height=rig.guidance().back();
+  require(height.command==MAV_CMD_GUIDED_CHANGE_ALTITUDE&&height.frame==MAV_FRAME_GLOBAL_RELATIVE_ALT_INT&&
+    height.z==75&&height.param3==0,"helm altitude did not map to a height above home at the FC's native climb rate");
+  rig.acknowledge(height.command);
+  for(int i=0;i<7;++i) {
+    rig.clock+=.01;
+    rig.helm(90,19);
+    rig.step(.1);
+  }
+  if(!rig.has("plane_guidance=ACKNOWLEDGED")||!rig.has("plane_guidance_acks=3")||
+     rig.count(MAVLINK_MSG_ID_COMMAND_INT)!=3)
+    throw std::runtime_error("unchanged stock decisions failed: "+rig.runtime.status());
+  rig.clock+=.01;
+  rig.text("IVPHELM_ALLSTOP","NothingToDo","pHelmIvP");
+  rig.step(.2);
+  require(rig.has("resume_permit=true")&&!rig.runtime.navigationGranted(),
+    "settled course and height did not permit a normal pause");
+  rig.clock+=.01;
+  rig.helm(90,24);
+  rig.step(.15);
+  require(rig.runtime.navigationGranted(),"settled live guidance did not permit fresh same-mode resume");
+  const auto changed=rig.guidance();
+  require(changed.size()==4&&changed.back().command==speed.command&&changed.back().param2==24&&
+    rig.countMode(plane::guided_mode)==1,"independent speed update rewrote other fields or reacquired Guided");
+  for(int i=0;i<6;++i) {
+    rig.clock+=.01;
+    rig.helm(90,24);
+    rig.step(.1);
+  }
+  require(rig.runtime.navigationGranted(),"pending guidance expired ahead of its reply window");
+  for(int i=0;i<3;++i) {
+    rig.clock+=.01;
+    rig.helm(90,24);
+    rig.step(.1);
+  }
+  require(!rig.runtime.navigationGranted()&&rig.countMode(plane::loiter_mode)==1&&
+    rig.count(MAVLINK_MSG_ID_COMMAND_INT)==4,
+    "missing acknowledgement retried, renewed its deadline or failed to hand back to Loiter");
+  rig.acknowledge(speed.command);
+  require(rig.has("plane_guidance_acks=3"),"late ACK resurrected retired guidance");
+}
+
+void testOperatorSpeedOnHelm(const char* path)
+{
+  Rig rig(path);
+  rig.north_cmps=0;
+  rig.east_cmps=2200;
+  rig.qualify();
+  acquireFromStockMail(rig,19);
+  for(const auto command:{MAV_CMD_GUIDED_CHANGE_HEADING,MAV_CMD_GUIDED_CHANGE_SPEED,MAV_CMD_GUIDED_CHANGE_ALTITUDE}) {
+    require(rig.guidance().back().command==command,"unexpected initial helm command before operator speed");
+    rig.acknowledge(command);
+    rig.helm(90,19);
+    rig.step(.12);
+  }
+  rig.clock+=.01;
+  rig.text("MAVMOOS_COMMAND","id=faster,action=change_speed,delta=2");
+  rig.step(.12);
+  auto sent=rig.guidance();
+  require(sent.size()==4&&sent.back().command==MAV_CMD_GUIDED_CHANGE_SPEED&&sent.back().param2==21,
+    "relative speed did not use the acknowledged non-nominal helm target as its baseline");
+  rig.acknowledge(MAV_CMD_GUIDED_CHANGE_SPEED);
+  rig.airspeed_mps=21;
+  for(int i=0;i<11;++i) {
+    rig.clock+=.01;
+    rig.helm(90,19);
+    rig.step(.15);
+  }
+  require(rig.commandResult("faster","COMPLETED")&&rig.guidance().size()==4,
+    "unchanged helm mail overrode the confirmed operator airspeed");
+  rig.clock+=.01;
+  rig.text("IVPHELM_ALLSTOP","NothingToDo","pHelmIvP");
+  rig.step(.2);
+  rig.clock+=.01;
+  rig.helm(90,19);
+  rig.step(.15);
+  require(rig.runtime.navigationGranted()&&rig.guidance().size()==4,
+    "normal pause lost the existing Guided airspeed setting");
+  rig.clock+=.01;
+  rig.text("MAVMOOS_COMMAND","id=faster-again,action=change_speed,delta=2");
+  rig.step(.12);
+  sent=rig.guidance();
+  require(sent.size()==5&&sent.back().param2==23,
+    "resumed operator adjustment did not start from the confirmed airspeed");
+  rig.acknowledge(MAV_CMD_GUIDED_CHANGE_SPEED);
+  rig.airspeed_mps=23;
+  for(int i=0;i<11;++i) {
+    rig.clock+=.01;
+    rig.helm(90,19);
+    rig.step(.15);
+  }
+  rig.clock+=.01;
+  rig.helm(90,25);
+  rig.step(.15);
+  sent=rig.guidance();
+  require(sent.size()==6&&sent.back().command==MAV_CMD_GUIDED_CHANGE_SPEED&&sent.back().param2==25,
+    "new helm airspeed did not replace the operator adjustment");
 }
 
 void testExplicitNativeTransitions(const char* path)
@@ -391,8 +552,8 @@ void testExplicitNativeTransitions(const char* path)
     Rig rig(path);
     rig.qualify();
     acquireFromStockMail(rig);
-    rig.readback(rig.lastPoint());
-    require(rig.runtime.navigation(intent(rig.clock+1.8,180)),"replacement Plane point did not enter the queue");
+    rig.acknowledge(MAV_CMD_GUIDED_CHANGE_HEADING);
+    require(rig.runtime.navigation(intent(rig.clock+1.8,180)),"replacement Plane guidance did not enter the queue");
     rig.clock+=.01;
     rig.text("MAVMOOS_COMMAND","id=native,action="+action);
     rig.step(.1);
@@ -438,7 +599,7 @@ void testPilotTakeoverDuringExplicitSend(const char* path)
   Rig rig(path);
   rig.qualify();
   acquireFromStockMail(rig);
-  rig.readback(rig.lastPoint());
+  rig.acknowledge(MAV_CMD_GUIDED_CHANGE_HEADING);
   rig.clock+=.01;
   rig.text("MAVMOOS_COMMAND","id=return,action=rtl");
   bool serialized=false;
@@ -587,6 +748,8 @@ int main(int argc,char** argv)
     testHandoff(argv[1]);
     testPauseExpiry(argv[1]);
     testLossAndFinalGate(argv[1]);
+    testLiveHelmGuidance(argv[1]);
+    testOperatorSpeedOnHelm(argv[1]);
     testExplicitNativeTransitions(argv[1]);
     testPilotTakeoverDuringExplicitSend(argv[1]);
     testNativeLoiterAndReturnWithoutHelm(argv[1]);

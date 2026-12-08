@@ -42,21 +42,16 @@ void checkWireAndBounds()
   vehicle.mode=plane::guided_mode;
   require(backend.acquisitionAllowed(vehicle,2)&&!backend.acquisitionCommand(vehicle,"resume",2),
     "Guided can only resume without a second mode effect");
-  auto frame=backend.navigationFrame(intent(3,90),vehicle,2,0,codec);
-  require(frame.has_value(),"qualified course did not encode");
-  const auto point=decode(*frame);
-  require(point.target_system==1&&point.target_component==1&&point.command==MAV_CMD_DO_REPOSITION&&
-    point.frame==MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,"invalid fixed-wing Guided target");
-  require(point.param1==-1&&point.param2==0&&point.param3==0&&point.param4==0&&point.z==75,
-    "target introduced mode change, radius/yaw override or speed request");
-  require(std::abs(point.x/1e7-43.)<1e-5&&point.y/1e7>-70.997&&point.y/1e7<-70.996,
-    "eastward 300 m lookahead geometry is incorrect");
+  require(!backend.navigationFrame(intent(3,90),vehicle,2,0,codec),
+    "conventional live course bypassed the runtime through a legacy position target");
   require(!backend.stopFrame(vehicle,2,0,codec),"fixed-wing stop must use native handback");
 
   auto rejected=intent(3);
   rejected.speed=0;
   require(!backend.navigationInputAllowed(rejected),"zero-speed fixed-wing target accepted");
   rejected=intent(3);rejected.speed=23;
+  require(backend.navigationInputAllowed(rejected),"valid non-nominal helm airspeed rejected");
+  rejected.speed=29;
   require(!backend.navigationInputAllowed(rejected),"out-of-profile speed accepted");
   rejected=intent(3);rejected.height=44;
   require(!backend.navigationInputAllowed(rejected),"unsafe height accepted");
@@ -68,21 +63,26 @@ void checkWireAndBounds()
   direct.latitude=43.001;
   direct.longitude=-71.001;
   const auto direct_frame=backend.navigationFrame(direct,vehicle,2,0,codec);
-  require(direct_frame&&decode(*direct_frame).x==430010000&&decode(*direct_frame).y==-710010000,
-    "exact operator waypoint was not encoded within the envelope");
+  require(direct_frame.has_value(),"exact operator waypoint was not encoded within the envelope");
+  const auto point=decode(*direct_frame);
+  require(point.target_system==1&&point.target_component==1&&point.command==MAV_CMD_DO_REPOSITION&&
+    point.frame==MAV_FRAME_GLOBAL_RELATIVE_ALT_INT&&point.x==430010000&&point.y==-710010000&&point.z==75&&
+    point.param1==-1&&point.param2==0&&point.param3==0&&point.param4==0,
+    "operator waypoint changed coordinates, speed or mode on wire");
   direct.latitude+=.02;
   require(!backend.navigationFrame(direct,vehicle,2,0,codec),"direct waypoint escaped the orbit reserve");
-  require(!backend.navigationFrame(intent(2),vehicle,2,0,codec),"expired motion target encoded");
+  direct.latitude-=.02;
+  direct.expires=2;
+  require(!backend.navigationFrame(direct,vehicle,2,0,codec),"expired motion target encoded");
   vehicle.latitude+=.009;
-  require(backend.flightReady(vehicle,2,true)&&!backend.navigationFrame(intent(3),vehicle,2,0,codec),
-    "outbound point failed to reserve its orbit margin");
-  require(backend.navigationFrame(intent(3,180),vehicle,2,0,codec).has_value(),
-    "safe inbound point rejected near envelope edge");
+  require(backend.flightReady(vehicle,2,true)&&!plane::courseWithinEnvelope(vehicle,0)&&
+    plane::courseWithinEnvelope(vehicle,180),"live course lost the outbound turn reserve");
 
   vehicle=airborne(2,plane::guided_mode);
   vehicle.longitude=vehicle.home_longitude=179.999;
-  frame=backend.navigationFrame(intent(3,90),vehicle,2,0,codec);
-  require(frame&&decode(*frame).y<0,"valid lookahead did not cross antimeridian");
+  const auto east=backend.directCourseTarget(vehicle,90);
+  require(east&&east->longitude<0&&plane::courseWithinEnvelope(vehicle,90),
+    "valid projected waypoint did not cross antimeridian");
 }
 
 void checkObservationAndHandback()

@@ -1,5 +1,5 @@
 """Exercise task dispatch through stock helm, with separate acquisition."""
-from control_workflow import POINT, distance, ensure_for, fields
+from control_workflow import COURSE_OVER_GROUND, command_acks, distance, ensure_for, fields, navigation_frames, signed_turn
 from flight_fixture import FBWA, GUIDED, LOITER, need, now
 from lifecycle import DIRECT, result
 from operator_nudges import exercise_operator_nudges, native_handback
@@ -22,22 +22,20 @@ def select(mission, identifier, action, timeout):
     active = result(mission, DIRECT, identifier, 'ACTIVE', mark)
 
     def paired():
-        home = mission.flight.latest('HOME_POSITION')
-        producer = mission.latest('DESIRED_HEADING', 'pHelmIvP', after=acquired)
-        if not home or not producer:
-            return None
-        for record, point in mission.tx(acquired):
-            if point.get_type() != 'COMMAND_INT' or point.command != POINT:
+        for record, message in navigation_frames(mission, acquired):
+            if message.command != COURSE_OVER_GROUND:
                 continue
-            for row in reversed(mission.flight.monitor.messages):
-                if row['mono'] <= record.at:
-                    break
-                if row['mavpackettype'] == 'POSITION_TARGET_GLOBAL_INT' and (row['lat_int'], row['lon_int']) == (point.x, point.y) and \
-                        abs(row['alt'] - home['altitude'] / 1000 - point.z) <= .3:
-                    return {'wire_mono': record.at, 'producer': producer, 'target': row}
+            producer = next((row for row in reversed(mission.moos_rows) if row.get('key') == 'DESIRED_HEADING' and
+                             row.get('source') == 'pHelmIvP' and acquired < row['mono'] and
+                             abs(record.at - row['mono']) <= .6 and
+                             abs(signed_turn(float(row['value']), message.param2)) <= .05), None)
+            if producer:
+                ack = next(command_acks(mission.flight.codec, mission.trace_records(), message.command, record.at), None)
+                if ack:
+                    return {'wire_mono': record.at, 'producer': producer, 'frame': message.to_dict(), 'ack_mono': ack[0].at}
         return None
 
-    target = mission.wait(8, paired, 'fresh stock behavior did not produce a paired native target')
+    target = mission.wait(8, paired, 'fresh stock behavior did not produce an acknowledged native course command')
     return mark, selected, acquired, {'active': active, 'selector': selector, 'ready': ready, 'target': target}
 
 
@@ -75,16 +73,14 @@ def exercise_helm_tasks(mission):
     expired = result(mission, DIRECT, 'fixture-task-survey', 'TIMED_OUT', survey_at, 24)
     expiry = float(fields(selected_survey)['expires'])
     native_handback(mission, survey_at)
-    need(not any(record.at >= expiry and message.get_type() == 'COMMAND_INT' and message.command == 192
-                 for record, message in mission.tx(survey_at)), 'task point crossed its original expiry')
+    need(not navigation_frames(mission, expiry), 'task guidance crossed its original expiry')
 
     voronoi_at, selected_voronoi, voronoi_acquire, voronoi_active = select(mission, 'fixture-task-voronoi', 'voronoi', 50)
     voronoi_motion = motion(mission, voronoi_at)
     takeover = flight.mode(FBWA)
     taken = result(mission, DIRECT, 'fixture-task-voronoi', 'CANCELLED', voronoi_at)
-    ensure_for(mission, 1, lambda: flight.heartbeat(FBWA, True) and not any(
-        message.get_type() == 'COMMAND_INT' and message.command == 192
-        for record, message in mission.tx(taken['mono'])), 'selected task emitted a new point after app-observed takeover')
+    ensure_for(mission, 1, lambda: flight.heartbeat(FBWA, True) and not navigation_frames(mission, taken['mono']),
+               'selected task emitted new guidance after app-observed takeover')
     restored = flight.mode(LOITER)
     mission.wait(10, lambda: flight.trimmed(LOITER), 'external Loiter restoration did not settle')
     ensure_for(mission, 1, lambda: not mission.state('MAVMOOS_PLANE_HELM_TASK_STATUS', selected='true') and

@@ -48,7 +48,19 @@ def verify_capture(directory, role):
     return sum(rows.values())
 
 
-def verify_lifecycle(report, frames, monitor, codec):
+def verify_guidance(receipt, frames, records, codec):
+    from control_workflow import command_acks
+
+    at = receipt['sent_mono']
+    frame = receipt['frame']
+    sent = next((message for record, message in frames if record.disposition == 'T' and record.at == at), None)
+    need(sent and sent.to_dict() == frame, 'recorded Guided command differs from the wire')
+    need(any(record.at == receipt['ack_mono'] and ack.to_dict() == receipt.get('ack', ack.to_dict())
+             for record, ack in command_acks(codec, records, frame['command'], at)),
+         'Guided command lacks its recorded addressed FC acknowledgement')
+
+
+def verify_lifecycle(report, frames, monitor, codec, records):
     workflow = report['workflow']
     modern = report['case'] == 'native-autoland'
     packets = [message for record, message in frames if record.disposition == 'T']
@@ -69,7 +81,13 @@ def verify_lifecycle(report, frames, monitor, codec):
     counts = Counter(message.get_type() for message in packets)
     need(counts['MISSION_COUNT'] == 1 and counts['MISSION_ITEM_INT'] == 6, 'validated six-row upload did not replay')
     airspeed_targets = arguments(codec.MAV_CMD_GUIDED_CHANGE_SPEED, 'param2')
-    need(airspeed_targets == [18, 15], 'wrong adjusted airspeed targets on wire')
+    stock = workflow['stock_target']
+    expected = [18, 15]
+    if 'airspeed' in stock:
+        for receipt in stock.values():
+            verify_guidance(receipt, frames, records, codec)
+        expected.insert(0, 22)
+    need(airspeed_targets == expected, 'wrong adjusted airspeed targets on wire')
     for name in ('independent_armed', 'speed_sensor', 'minimum_sensor', 'independent_disarm', 'touchdown', 'landed'):
         need(workflow[name] in monitor, f'{name} is absent from independent monitor evidence')
     landing_mode = 26 if modern else 10
@@ -130,13 +148,12 @@ def verify_operator_nudges(directory, report, frames, monitor, codec):
             'altitude_target_m': altitude.z, 'home_marker_control_free': True}
 
 
-def verify_helm_tasks(directory, report, frames, monitor, codec):
-    from control_workflow import distance, fields
+def verify_helm_tasks(directory, report, frames, monitor, codec, records):
+    from control_workflow import COURSE_OVER_GROUND, distance, fields, is_navigation, signed_turn
 
     workflow = report['workflow']
     raw_mail = [json.loads(line) for line in (directory / 'moos-probe.jsonl').read_text().splitlines() if line.startswith('{')]
-    points = {record.at: message for record, message in frames if record.disposition == 'T' and
-              message.get_type() == 'COMMAND_INT' and message.command == codec.MAV_CMD_DO_REPOSITION}
+    targets = {record.at: message for record, message in frames if record.disposition == 'T' and is_navigation(message)}
     guided = [record.at for record, message in frames if record.disposition == 'T' and
               message.get_type() == 'COMMAND_LONG' and message.command == codec.MAV_CMD_DO_SET_MODE and message.param2 == 15]
     for action in ('return', 'survey', 'voronoi'):
@@ -152,9 +169,15 @@ def verify_helm_tasks(directory, report, frames, monitor, codec):
              request['mono'] < ready['mono'] < acquired < target['wire_mono'] and
              not any(request['mono'] <= stamp < acquired for stamp in guided),
              f'{action} selection, stock activeflag and separate acquisition did not replay')
-        sent = points.get(target['wire_mono'])
-        need(sent and target['target'] in monitor and (sent.x, sent.y) ==
-             (target['target']['lat_int'], target['target']['lon_int']), f'{action} lacked paired native target evidence')
+        if 'frame' in target:
+            verify_guidance(target | {'sent_mono': target['wire_mono']}, frames, records, codec)
+            need(target['frame']['command'] == COURSE_OVER_GROUND and target['producer']['source'] == 'pHelmIvP' and
+                 abs(signed_turn(target['frame']['param2'], target['producer']['value'])) <= .05,
+                 f'{action} native course differs from the stock helm decision')
+        else:
+            sent = targets.get(target['wire_mono'])
+            need(sent and target['target'] in monitor and (sent.x, sent.y) ==
+                 (target['target']['lat_int'], target['target']['lon_int']), f'{action} lacked paired native target evidence')
     for action in ('survey', 'voronoi'):
         movement = workflow[action + '_motion']
         need(movement['start'] in monitor and movement['stop'] in monitor and
@@ -163,9 +186,9 @@ def verify_helm_tasks(directory, report, frames, monitor, codec):
     takeover = workflow['voronoi_cancelled']['mono']
     need(workflow['return_closure_m'] >= 35 and fields(workflow['return_cancelled'])['reason'] == 'explicit_task_cancel' and
          fields(workflow['survey_expired'])['reason'] == 'original_task_deadline' and
-         not any(expiry <= stamp < workflow['voronoi_acquired_mono'] for stamp in points) and
+         not any(expiry <= stamp < workflow['voronoi_acquired_mono'] for stamp in targets) and
          workflow['external_takeover'] in monitor and workflow['external_takeover']['custom_mode'] == 5 and
-         not any(stamp >= takeover for stamp in points), 'return cancellation, survey expiry or takeover replay differs')
+         not any(stamp >= takeover for stamp in targets), 'return cancellation, survey expiry or takeover replay differs')
     nudges = workflow['nudges']
     dwell = nudges['post_completion_altitude_dwell']
     interval = dwell[-1]['position']['mono'] - dwell[0]['position']['mono']
@@ -180,7 +203,8 @@ def verify_helm_tasks(directory, report, frames, monitor, codec):
 
 
 def verify_control_boundaries(directory, report, records_by_trace):
-    from control_workflow import FBWA, GUIDED, LOITER, POINT, RTL, SET_MODE, packet_frames
+    from control_workflow import (AIRSPEED, COURSE_OVER_GROUND, FBWA, GUIDED, LOITER, POINT, RTL, SET_MODE,
+                                  command_acks, is_navigation, packet_frames)
     from pymavlink.dialects.v20 import all as codec
 
     case = report['case']
@@ -189,11 +213,11 @@ def verify_control_boundaries(directory, report, records_by_trace):
     frames = list(packet_frames(codec, old_trace))
     monitor = [json.loads(line) for line in (directory / 'monitor-rx.jsonl').read_text().splitlines()]
     if case in ('lifecycle', 'native-autoland'):
-        return verify_lifecycle(report, frames, monitor, codec)
+        return verify_lifecycle(report, frames, monitor, codec, old_trace)
     if case == 'operator-nudges':
         return verify_operator_nudges(directory, report, frames, monitor, codec)
     if case == 'helm-tasks':
-        return verify_helm_tasks(directory, report, frames, monitor, codec)
+        return verify_helm_tasks(directory, report, frames, monitor, codec, old_trace)
     if case == 'helm-mode-stress':
         from helm_mode_stress import audit
         actual = audit(directory, report, old_trace)
@@ -206,23 +230,36 @@ def verify_control_boundaries(directory, report, records_by_trace):
              'takeover replay did not recover exactly one matching held/released packet')
         at = delivered[0][0].at
         target = delivered[0][1]
-        need(at == workflow['late_target_delivered_mono'] and target.command == POINT,
-             'takeover receipt did not identify the actual released point')
+        need(at == workflow['late_target_delivered_mono'] and target.command in (POINT, COURSE_OVER_GROUND),
+             'takeover receipt did not identify the actual released target')
         previous = [row for row in monitor if row['mavpackettype'] == 'HEARTBEAT' and row['mono'] <= at]
         need(previous and previous[-1]['custom_mode'] == FBWA, 'delayed packet was not delivered under verified FBWA')
-        acks = []
-        for record in old_trace:
-            if record.disposition != 'R' or not 0 < record.at - at <= 1:
-                continue
-            decoder = codec.MAVLink(None)
-            decoder.robust_parsing = True
-            for msg in decoder.parse_buffer(record.data) or []:
-                if (msg.get_srcSystem(), msg.get_srcComponent()) == (1, 1) and msg.get_type() == 'COMMAND_ACK' and (
-                        msg.command, msg.result, msg.target_system, msg.target_component) == (POINT, 4, 245, 191):
-                    acks.append((record, msg))
+        acks = list(command_acks(codec, old_trace, target.command, at, 4))
         need(len(acks) == 1, 'exact delayed target did not yield one targeted FC failure result')
         return {'held_and_delivered_same_bytes': True, 'fc_rejected_in_mode': FBWA,
                 'ack_delay_s': acks[0][0].at - at, 'ack': acks[0][1].to_dict()}
+    if case == 'normal' and 'airspeed_update' in workflow:
+        changed = workflow['airspeed_update']
+        verify_guidance(changed, frames, old_trace, codec)
+        samples = workflow['airspeed_samples']
+        need(changed['frame']['command'] == AIRSPEED and changed['frame']['param2'] == 18 and
+             samples[-1]['mono'] - samples[0]['mono'] >= 1.5 and
+             all(row in monitor and row['mono'] >= changed['ack_mono'] and
+                 row['flags'] & 3 == 2 and abs(row['airspeed'] - 18) <= 1.75 for row in samples),
+             'changed helm speed lacks the matching measured airspeed dwell')
+        return {'helm_airspeed_mps': 18, 'observed_airspeed_mps': [row['airspeed'] for row in samples]}
+    if case == 'guidance-ack-loss':
+        requested, sent, dropped, handed, restored = (workflow[key] for key in
+            ('request_mono', 'sent_mono', 'dropped_ack_mono', 'handback_mono', 'fresh_acquire_mono'))
+        navigation = [(r.at, m) for r, m in frames if r.disposition == 'T' and requested < r.at < restored and
+                      is_navigation(m)]
+        acks = list(command_acks(codec, old_trace, COURSE_OVER_GROUND, sent, kinds='i'))
+        need(requested < sent < dropped < handed < restored and len(navigation) == len(acks) == 1 and
+             navigation[0][0] == sent and navigation[0][1].command == COURSE_OVER_GROUND and
+             acks[0][0].at == dropped and not list(command_acks(codec, old_trace, COURSE_OVER_GROUND, sent)) and
+             any(row['mavpackettype'] == 'HEARTBEAT' and row['mono'] == handed and row['custom_mode'] == LOITER
+                 for row in monitor), 'lost course acknowledgement, single send and native handback did not replay')
+        return {'accepted_ack_withheld': True, 'guide_attempts': 1, 'confirmed_mode': LOITER}
     if case.startswith('loss-'):
         rtl = workflow['rtl_mono']
         before = [row for row in monitor if row['mavpackettype'] == 'HEARTBEAT' and row['mono'] < rtl]

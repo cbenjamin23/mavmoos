@@ -5,6 +5,8 @@
 
 namespace mavmoos::runtime::plane {
 inline constexpr double operator_min_airspeed=15.,operator_max_airspeed=28.;
+inline constexpr double guided_speed_rate=2.,helm_airspeed_step=.25;
+inline constexpr double lookahead_m=300.,home_radius_m=1200.,turn_reserve_m=120.;
 inline constexpr unsigned manual_mode=0,auto_mode=10,autoland_mode=26;
 inline constexpr int native_approach_distance_m=485,native_approach_height_m=45;
 
@@ -36,8 +38,44 @@ inline bool manualCommand(const CommandRequest& r)
 inline bool speedCommand(const CommandRequest& r)
 {
   return r.command==MAV_CMD_GUIDED_CHANGE_SPEED&&r.params[0]==0&&
-    r.params[1]>=operator_min_airspeed&&r.params[1]<=operator_max_airspeed&&r.params[2]==2&&
+    r.params[1]>=operator_min_airspeed&&r.params[1]<=operator_max_airspeed&&r.params[2]==guided_speed_rate&&
     std::all_of(r.params.begin()+3,r.params.end(),[](float value){return value==0;});
+}
+
+struct Point { double lat,lon; };
+
+inline bool valid(Point point)
+{
+  return std::isfinite(point.lat)&&std::isfinite(point.lon)&&std::abs(point.lat)<90&&std::abs(point.lon)<=180;
+}
+
+inline double separation(Point from,Point to)
+{
+  constexpr double radians=3.14159265358979323846/180.,earth_radius_m=6371000.;
+  const double lat1=from.lat*radians,lat2=to.lat*radians;
+  const double dlon=std::remainder(to.lon-from.lon,360.)*radians;
+  const double sin_lat=std::sin((lat2-lat1)/2),sin_lon=std::sin(dlon/2);
+  const double haversine=sin_lat*sin_lat+std::cos(lat1)*std::cos(lat2)*sin_lon*sin_lon;
+  return 2*earth_radius_m*std::asin(std::sqrt(std::clamp(haversine,0.,1.)));
+}
+
+inline Point lookahead(Point from,double course)
+{
+  constexpr double radians=3.14159265358979323846/180.,earth_radius_m=6371000.;
+  const double angle=lookahead_m/earth_radius_m;
+  const double lat1=from.lat*radians,bearing=course*radians;
+  const double lat2=std::asin(std::clamp(std::sin(lat1)*std::cos(angle)+
+    std::cos(lat1)*std::sin(angle)*std::cos(bearing),-1.,1.));
+  const double delta_lon=std::atan2(std::sin(bearing)*std::sin(angle)*std::cos(lat1),
+    std::cos(angle)-std::sin(lat1)*std::sin(lat2));
+  return {lat2/radians,std::remainder(from.lon+delta_lon/radians,360.)};
+}
+
+inline bool courseWithinEnvelope(const Vehicle& vehicle,double course)
+{
+  const Point home{vehicle.home_latitude,vehicle.home_longitude};
+  const auto ahead=lookahead({vehicle.latitude,vehicle.longitude},course);
+  return vehicle.home_valid&&valid(home)&&valid(ahead)&&separation(home,ahead)<=home_radius_m-turn_reserve_m;
 }
 
 inline constexpr unsigned lifecycle_items=6,takeoff_item=1,takeoff_hold_item=2,

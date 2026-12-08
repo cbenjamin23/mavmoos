@@ -754,14 +754,17 @@ private:
         report(operation->id,operation->action,"NO_OP","already_in_requested_arm_state");return;
       }
     } else if(request.command==MAV_CMD_GUIDED_CHANGE_SPEED) {
+      const auto helm_speed=m_direct?std::nullopt:m_tasks.airspeedIntent();
+      if(helm_speed!=m_speed_override_helm_intent)m_speed_target.reset();
       const double target=operation->action=="reset_speed_min"?plane::operator_min_airspeed:
-        m_speed_target.value_or(plane::cruise_ground_intent)+operation->delta;
+        m_speed_target.value_or(helm_speed.value_or(plane::cruise_ground_intent))+operation->delta;
       request.params[1]=static_cast<float>(target);
-      request.params[2]=2;
+      request.params[2]=plane::guided_speed_rate;
       request.operation_expires=original+20;
       if(!plane::speedCommand(request)) {
         report(operation->id,operation->action,"REJECTED","airspeed_outside_qualified_envelope");return;
       }
+      m_speed_override_helm_intent=helm_speed;
     } else {
       if(operation->origin==operation->mode) {
         m_seen.insert(operation->id);
@@ -782,7 +785,10 @@ private:
   {
     const double now=m_services.now();
     const auto& v=m_services.vehicle();
-    if(v.mode!=plane::guided_mode||!m_services.navigationGranted())m_speed_target.reset();
+    if(v.mode!=plane::guided_mode||(!m_services.navigationGranted()&&!m_tasks.airspeedIntent())) {
+      m_speed_target.reset();
+      m_speed_override_helm_intent.reset();
+    }
     if(!m_operation)return;
     auto& operation=*m_operation;
     if(!std::isfinite(now)||now>=operation.request.operation_expires||
@@ -882,6 +888,7 @@ private:
   std::optional<ModeOperation> m_operation;
   std::optional<DirectOperation> m_direct;
   std::optional<double> m_speed_target;
+  std::optional<double> m_speed_override_helm_intent;
   std::optional<FlightOperation> m_flight;
   std::optional<Release> m_release;
   std::string m_retained;
