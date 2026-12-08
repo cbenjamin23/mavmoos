@@ -27,6 +27,17 @@ EOF
     esac
 done
 
+# A selected full Xcode install can block the compiler until its license is
+# accepted. In that case, use the standalone Command Line Tools for this build.
+command_line_tools=/Library/Developer/CommandLineTools
+if [[ "$(uname -s)" == Darwin && -z "${DEVELOPER_DIR:-}" &&
+      -x "$command_line_tools/usr/bin/clang++" ]] &&
+   ! /usr/bin/clang++ --version >/dev/null 2>&1 &&
+   DEVELOPER_DIR="$command_line_tools" /usr/bin/clang++ --version >/dev/null 2>&1; then
+    export DEVELOPER_DIR="$command_line_tools"
+    printf 'Using the macOS Command Line Tools for this build.\n'
+fi
+
 configure=(-S "$root" -B "$root/build")
 if [[ -n "${MOOS_IVP_ROOT:-}" ]]; then
     moos_root=$(cd "$MOOS_IVP_ROOT" && pwd -P)
